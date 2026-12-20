@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Term } from '../types'
+import { mask, refine, TIMEOUT_MS } from './refine'
 
 const COMMAND = '/단어'
 
@@ -10,6 +11,8 @@ const terms = atom({ plugin: 'glossary', key: 'terms' } as const, [])
 const asked = atom({ plugin: 'glossary', key: 'asked' } as const, [])
 const isOn = atom({ plugin: 'glossary', key: 'isOn' } as const, true)
 const opened = atom({ plugin: 'glossary', key: 'opened' } as const, [])
+// Each copy-edited reply by its original text; the stored message keeps the original.
+const refined = atom({ plugin: 'glossary', key: 'refined' } as const, {})
 
 const SYSTEM = `You keep a glossary for an office worker in finance who does not write software. They read reports daily but do not know developer vocabulary: even "commit", "push", "branch", "repository", "local", "remote", "hook", "plugin", "JSON" are unfamiliar to them.
 From the recent conversation, pick the terms this reader would not understand:
@@ -255,9 +258,6 @@ const lineOf = (line: string, list: Term[]) => {
 // this call picks them as well; only what is written is paid for.
 const MAX_TOKENS = 32_000
 
-// The longest a call may take: the slowest measured took 55 seconds, and a call that never answers holds up the queue.
-const TIMEOUT_MS = 120_000
-
 type Message = { role: string; text: string }
 
 // A user-role message the person did not type: a skill's body, a hook's or another session's message, an interruption
@@ -297,8 +297,7 @@ const shows = (text: string, term: Term) =>
 // One collection, on the conversation as it stood when its turn ended. Held terms are never let go: the call names only
 // those its conversation mentions, so it stays a few thousand tokens long however many the session holds, far inside
 // Claude Haiku 5.5's lowest price tier (100K input tokens).
-async function collect($: EngineInterface, recent: Message[]) {
-  const transcript = recent.map(message => `${message.role}: ${message.role === 'user' ? theirsClipped(message.text) : clip(message.text, 2000)}`).join('\n')
+async function collect($: EngineInterface, recent: Message[], transcript: string) {
   const { askedHeld, chosen } = await glossary($)
   const lower = transcript.toLowerCase()
   const named = (list: Term[], isIn: (one: Term) => boolean) => list.filter(isIn).map(one => one.term).join(', ') || '(none)'
@@ -340,6 +339,23 @@ async function collect($: EngineInterface, recent: Message[]) {
 let queue: Promise<unknown> = Promise.resolve()
 let era = 0
 
+// The conversation as both model requests read it: the last reply whole with its code hidden, so all of it can be edited.
+const conversationOf = (recent: Message[], reply: Message | undefined) =>
+  recent
+    .map(message => {
+      if (message === reply) return `${message.role}: ${mask(message.text).masked}`
+      return `${message.role}: ${message.role === 'user' ? theirsClipped(message.text) : clip(message.text, 2000)}`
+    })
+    .join('\n')
+
+// Copy-edits a reply, the glossary's terms in it kept, and holds the result for drawing.
+async function refineReply($: EngineInterface, text: string, conversation: string) {
+  const { askedHeld, chosen } = await glossary($)
+  const keep = [...askedHeld, ...chosen].filter(one => place(text, one) !== -1).map(one => one.term)
+  const fixed = await refine($, text, conversation, keep)
+  if (fixed !== text) await update($, refined, held => ({ ...held, [text]: fixed }))
+}
+
 // Shows or hides the terms marked in replies; collecting goes on either way.
 async function toggle($: EngineInterface) {
   const shown = !(await read($, isOn))
@@ -373,10 +389,15 @@ export const register: Register = on => {
       const asking = written.findLast(message => message.role === 'user')
       const last = written.slice(-6)
       const recent = asking === undefined || last.includes(asking) ? last : [asking, ...written.slice(-5)]
+      const reply = recent.findLast(message => message.role === 'assistant')
+      const conversation = conversationOf(recent, reply)
       const mine = era
+      // Terms first, so the edit that follows can keep them; a failed collection still lets the reply be edited.
       queue = queue
-        .then(() => (mine === era ? collect($, recent) : undefined))
+        .then(() => (mine === era ? collect($, recent, conversation) : undefined))
         .catch(() => $.ui.status('단어 사전: 용어 수집 중 오류가 났습니다.'))
+        .catch(() => undefined)
+        .then(() => (mine === era && reply !== undefined ? refineReply($, reply.text, conversation) : undefined))
         .catch(() => undefined)
     }
     return done
@@ -398,7 +419,10 @@ export const register: Register = on => {
   // A reply's blocks that mention a term are drawn by hand, word by word, each term underlined in the prose itself:
   // the pointer on its word shows the short explanation in a card, and a click turns that card into the full explanation.
   // Other blocks keep the engine's markdown. Only the fullscreen layout follows the pointer and reports clicks.
-  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+  on('ui.render', { component: 'AssistantMessage' }, async ($, raw, next) => {
+    // A copy-edited reply takes the place of its original for everything below, the engine's drawing included.
+    const fixed = raw.props.isSummary ? undefined : (await read($, refined))[raw.props.text]
+    const e = fixed === undefined ? raw : { ...raw, props: { ...raw.props, text: fixed } }
     // Only the terminal draws a `Client`, which reports the click and the pointer leaving a word.
     if (e.surface !== 'terminal' || e.viewport?.isFullscreen !== true || e.props.isSummary || !(await read($, isOn))) return next(e)
     const { askedHeld, chosen } = await glossary($)
@@ -411,23 +435,31 @@ export const register: Register = on => {
     const columns = Math.max(20, e.viewport.columns - 2)
     // Which of the message's rows the viewport shows; absent, the whole message is taken as shown.
     const shown = e.props.onScreen
-    // The viewport rows above the message's first shown row: none when the message's top is scrolled away, else unknown
-    // but at least those a message cut at the bottom leaves above it (the prompt's rows, about eight, set aside).
-    const before = shown === undefined || shown === null || shown.first > 0 || shown.last + 1 >= shown.of ? 0 : Math.max(0, e.viewport.rows - 8 - (shown.last + 1))
     // A card for a term's word: above and to the right of the word by default, flipped below when the rows above
     // are too few and to the left when the columns to the right are, never over the word.
     // Every row is padded to the card's width so its solid background hides the text beneath.
+    // The card stays within the message's own shown rows: whatever the engine draws around the message, such as the
+    // turn's closing line, the status line or the pinned top row, is redrawn after it and writes over a card crossing it.
     const card = (one: Term, isWide: boolean, row: number, column: number, size: number, scope: string) => {
       const body = isWide ? (one.detail ?? one.desc) : one.desc
-      const height = (inner: number) => wrap(body, inner).length + 4
-      // Rows are estimated, and the viewport's top row may hold the pinned prompt, so a card rising past them is kept
-      // a margin away: the terminal pushes a card that crosses the top edge back down over the word.
-      const roomAbove = row - (shown?.first ?? 0) + before - MARGIN
-      // Below, only the message's rows the viewport shows count: the prompt is drawn over whatever lies past them.
+      // Rows are estimated, so an edge the card may meet keeps a margin: the viewport's top, when the message's top is
+      // scrolled past it, and the message's last shown row.
+      const roomAbove = row - (shown?.first ?? 0) - ((shown?.first ?? 0) > 0 ? MARGIN : 0)
       const roomBelow = (shown?.last ?? Number.POSITIVE_INFINITY) - row - MARGIN
       // A fixed width, so one term's card keeps its shape wherever the word sits.
       const inner = Math.min(isWide ? DETAIL_WIDTH : CARD_WIDTH, columns) - 4
-      const isBelow = height(inner) > roomAbove && (height(inner) <= roomBelow || roomBelow > roomAbove)
+      const lines = wrap(body, inner)
+      // Two borders, the title and the hint around the body.
+      const height = lines.length + 4
+      const isBelow = height > roomAbove && (height <= roomBelow || roomBelow > roomAbove)
+      // Too tall for either side, the card is cut to the side it took: the hint goes first, then the body's last rows,
+      // one row of the body always kept and ended with an ellipsis.
+      const room = isBelow ? roomBelow : roomAbove
+      const isCut = height > room
+      const hasHint = !isCut || room - 3 >= 2
+      const kept = isCut ? lines.slice(0, Math.max(1, room - (hasHint ? 4 : 3))) : lines
+      const ended = (line: string): string => (cells(`${line}…`) <= inner ? `${line}…` : ended([...line].slice(0, -1).join('')))
+      const shownLines = isCut ? [...kept.slice(0, -1), ended(kept.at(-1) ?? '')] : kept
       const width = inner + 4
       const isRight = column + width <= columns
       // The card's left edge from the word's.
@@ -436,8 +468,8 @@ export const register: Register = on => {
         <Box width={width} borderStyle="round" borderColor={CARD.border} backgroundColor={CARD.background} flexDirection="column">
           {[
             { text: one.term, color: CARD.title, bold: true },
-            ...wrap(body, inner).map(text => ({ text, color: CARD.text, bold: false })),
-            { text: isWide ? '다시 누르면 접힙니다' : '누르면 자세히 봅니다', color: CARD.hint, bold: false },
+            ...shownLines.map(text => ({ text, color: CARD.text, bold: false })),
+            ...(hasHint ? [{ text: isWide ? '다시 누르면 접힙니다' : '누르면 자세히 봅니다', color: CARD.hint, bold: false }] : []),
           ].map(line => (
             <Text bold={line.bold} color={line.color} backgroundColor={CARD.background} wrap="truncate">
               {` ${line.text}${' '.repeat(Math.max(0, inner - cells(line.text)))} `}

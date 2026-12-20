@@ -166,6 +166,27 @@ test('with rows to spare above, the card rises over the word to its right', asyn
   expect(card?.props).toMatchObject({ bottom: 1, left: 0, display: 'none' })
 })
 
+test("a card too tall for the reply's rows on either side is cut to the rows it has, never past the reply's last row", async ($, on) => {
+  await seed($, on)
+  const reply = await $.ui.mount({
+    plugin: 'glossary',
+    surface: 'terminal',
+    component: 'AssistantMessage',
+    props: {
+      text: ['첫 줄입니다.', '둘째 줄에서 커밋을 마쳤습니다.', '셋째 줄입니다.', '넷째 줄입니다.', '다섯째 줄입니다.'].join('\n\n'),
+      isFirstOfReply: true,
+      onScreen: { first: 0, last: 8, of: 9 },
+    },
+    viewport: { columns: 120, rows: 40, isFullscreen: true },
+  })
+  const [card] = (await reply.findAll({ type: 'Box' })).filter(box => box.props.position === 'absolute')
+  expect(card?.props).toMatchObject({ top: 3, display: 'none' })
+  // The word stands on row 2, so rows 3 to 6 keep a margin from row 8: two borders and two rows inside.
+  const rows = (await reply.findAll({ type: 'Text' })).filter(one => one.props.backgroundColor !== undefined)
+  expect(rows).toHaveLength(2)
+  expect(rows[1]?.text.trimEnd().endsWith('…')).toBe(true)
+})
+
 // One case per kind of place a term may stand, against one glossary; the expected marks follow the reading order.
 const TABLE: { kind: string; text: string; marks: string[] }[] = [
   { kind: 'an English term inside a longer word', text: 'README 와 readme 를 봤습니다.', marks: ['README'] },
